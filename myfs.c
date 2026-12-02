@@ -31,7 +31,17 @@ ArquivoDescritor tabelaDesArq[MAX_FDS];
 // um positivo se ocioso ou, caso contrario, 0.
 int myFSIsIdle(Disk *d)
 {
-	return 0;
+
+	for (int i = 0; i < MAX_FDS; i++)
+	{
+
+		if (tabelaDesArq[i].ocupado)
+		{
+			return 0;
+		}
+	}
+
+	return 1;
 }
 
 // Funcao para formatacao de um disco com o novo sistema de arquivos
