@@ -14,6 +14,7 @@
 #include "vfs.h"
 #include "inode.h"
 #include "util.h"
+#include <string.h>
 
 // Declaracoes globais
 typedef struct
@@ -50,7 +51,33 @@ int myFSIsIdle(Disk *d)
 // retorna -1.
 int myFSFormat(Disk *d, unsigned int blockSize)
 {
-	return -1;
+	if (!d || blockSize == 0 || blockSize % DISK_SECTORDATASIZE)
+		return -1;
+
+	unsigned long tDisco = diskGetNumSectors(d);
+	unsigned long sectReservaInode = tDisco / 16; 
+	unsigned long tInode = sectReservaInode * inodeNumInodesPerSector();
+	unsigned long setDados = inodeAreaBeginSector() + sectReservaInode;
+	if (sectReservaInode == 0 || setDados >= tDisco)
+		return -1;
+	unsigned long tBloco = (tDisco - setDados) / (blockSize / DISK_SECTORDATASIZE);
+
+	unsigned char setor[DISK_SECTORDATASIZE] = {0}; 
+	ul2char(blockSize, &setor[0]);
+	ul2char(tBloco, &setor[4]);
+	ul2char(tInode, &setor[8]);
+	ul2char(setDados, &setor[12]);
+	if (diskWriteSector(d, 1, setor) < 0)
+		return -1;
+
+	for (unsigned long i = 1; i <= tInode; i++)
+	{ 
+		Inode *in = inodeCreate(i, d);
+		if (!in)
+			return -1;
+		free(in);
+	}
+	return tBloco;
 }
 
 // Funcao para montagem/desmontagem do sistema de arquivos, se possível.
