@@ -27,6 +27,15 @@ typedef struct
 // Tabela global de descritores
 ArquivoDescritor tabelaDesArq[MAX_FDS];
 
+// isso aqui é em relação a montagem do disco
+unsigned int tamanhoBloco;
+unsigned int totalBlocos;
+unsigned int totalInodes;
+unsigned int inicioDados;
+
+Disk *discoMontado = NULL;
+int sistemaMontado = 0;
+
 // Funcao para verificacao se o sistema de arquivos está ocioso, ou seja,
 // se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
 // um positivo se ocioso ou, caso contrario, 0.
@@ -55,14 +64,14 @@ int myFSFormat(Disk *d, unsigned int blockSize)
 		return -1;
 
 	unsigned long tDisco = diskGetNumSectors(d);
-	unsigned long sectReservaInode = tDisco / 16; 
+	unsigned long sectReservaInode = tDisco / 16;
 	unsigned long tInode = sectReservaInode * inodeNumInodesPerSector();
 	unsigned long setDados = inodeAreaBeginSector() + sectReservaInode;
 	if (sectReservaInode == 0 || setDados >= tDisco)
 		return -1;
 	unsigned long tBloco = (tDisco - setDados) / (blockSize / DISK_SECTORDATASIZE);
 
-	unsigned char setor[DISK_SECTORDATASIZE] = {0}; 
+	unsigned char setor[DISK_SECTORDATASIZE] = {0};
 	ul2char(blockSize, &setor[0]);
 	ul2char(tBloco, &setor[4]);
 	ul2char(tInode, &setor[8]);
@@ -71,7 +80,7 @@ int myFSFormat(Disk *d, unsigned int blockSize)
 		return -1;
 
 	for (unsigned long i = 1; i <= tInode; i++)
-	{ 
+	{
 		Inode *in = inodeCreate(i, d);
 		if (!in)
 			return -1;
@@ -87,6 +96,54 @@ int myFSFormat(Disk *d, unsigned int blockSize)
 // montagem ou desmontagem foi bem sucedida ou, caso contrario, 0.
 int myFSxMount(Disk *d, int x)
 {
+	unsigned char setor[DISK_SECTORDATASIZE];
+
+	if (d == NULL)
+		return 0;
+
+	if (x == 1)
+	{
+		if (sistemaMontado)
+			return 0;
+
+		if (diskReadSector(d, 1, setor) < 0)
+			return 0;
+
+		char2ul(&setor[0], &tamanhoBloco);
+		char2ul(&setor[4], &totalBlocos);
+		char2ul(&setor[8], &totalInodes);
+		char2ul(&setor[12], &inicioDados);
+
+		if (tamanhoBloco == 0 ||
+			tamanhoBloco % DISK_SECTORDATASIZE != 0 ||
+			totalBlocos == 0 ||
+			totalInodes == 0)
+			return 0;
+
+		if (inicioDados >= diskGetNumSectors(d))
+			return 0;
+
+		discoMontado = d;
+		sistemaMontado = 1;
+
+		return 1;
+	}
+
+	// DESMONTAGEM
+	else if (x == 0)
+	{
+		if (!sistemaMontado || discoMontado != d)
+			return 0;
+
+		if (!myFSIsIdle(d))
+			return 0;
+
+		discoMontado = NULL;
+		sistemaMontado = 0;
+
+		return 1;
+	}
+
 	return 0;
 }
 
