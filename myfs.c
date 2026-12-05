@@ -129,7 +129,6 @@ int myFSxMount(Disk *d, int x)
 		return 1;
 	}
 
-	// DESMONTAGEM
 	else if (x == 0)
 	{
 		if (!sistemaMontado || discoMontado != d)
