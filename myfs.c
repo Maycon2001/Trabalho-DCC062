@@ -305,98 +305,203 @@ int myFSOpen(Disk *d, const char *path)
 // efetivamente lidos em caso de sucesso ou -1, caso contrario.
 int myFSRead(int fd, char *buf, unsigned int nbytes)
 {
-	if (fd < 0 || fd >= MAX_FDS)
+	if (fd < 1 || fd > MAX_FDS || !sistemaMontado || discoMontado == NULL)
+		return -1;
+	if (buf == NULL && nbytes > 0)
 		return -1;
 
-	if (!tabelaDesArq[fd].ocupado)
+	int indice = fd - 1;
+	ArquivoDescritor *descritor = &tabelaDesArq[indice];
+	if (!descritor->ocupado || descritor->inode == NULL ||
+	    descritor->tipo != FILETYPE_REGULAR)
+		return -1;
+	if (nbytes == 0)
+		return 0;
+	if (tamanhoBloco == 0 || tamanhoBloco % DISK_SECTORDATASIZE != 0)
 		return -1;
 
-	if (tabelaDesArq[fd].inode == NULL)
-		return -1;
-
-	if (buf == NULL)
-		return -1;
-
-	Inode *inode = tabelaDesArq[fd].inode;
-
+	Inode *inode = descritor->inode;
 	unsigned int tamanhoArquivo = inodeGetFileSize(inode);
-
-	if (tabelaDesArq[fd].cursor >= tamanhoArquivo)
+	if (descritor->cursor >= tamanhoArquivo)
 		return 0;
 
-	unsigned int restantes = tamanhoArquivo - tabelaDesArq[fd].cursor;
-
 	unsigned int quantidade = nbytes;
+	if (quantidade > tamanhoArquivo - descritor->cursor)
+		quantidade = tamanhoArquivo - descritor->cursor;
 
-	if (quantidade > restantes)
-		quantidade = restantes;
-
-	unsigned int numBloco = tabelaDesArq[fd].cursor / tamanhoBloco;
-	unsigned int offsetBloco = tabelaDesArq[fd].cursor % tamanhoBloco;
-	unsigned int enderecoBloco = inodeGetBlockAddr(inode, numBloco);
-
-	if (enderecoBloco == 0)
-		return -1;
-
-	unsigned int setorNoBloco = offsetBloco / DISK_SECTORDATASIZE;
-
-	unsigned int offsetSetor = offsetBloco % DISK_SECTORDATASIZE;
-	unsigned int enderecoSetor = enderecoBloco + setorNoBloco;
-	unsigned char setor[DISK_SECTORDATASIZE];
-	if (diskReadSector(discoMontado, enderecoSetor, setor) < 0)
-		return -1;
-	unsigned int espacoSetor = DISK_SECTORDATASIZE - offsetSetor;
-	unsigned int copiar = quantidade;
-
-	if (copiar > espacoSetor)
-		copiar = espacoSetor;
-
-	memcpy(buf, setor + offsetSetor, copiar);
 	unsigned int lidos = 0;
-
 	while (lidos < quantidade)
 	{
+		unsigned int posicao = descritor->cursor;
+		unsigned int numeroBloco = posicao / tamanhoBloco;
+		unsigned int offsetBloco = posicao % tamanhoBloco;
+		unsigned int enderecoBloco = inodeGetBlockAddr(inode, numeroBloco);
+		if (enderecoBloco == 0)
+			return lidos > 0 ? (int)lidos : -1;
+
+		unsigned int offsetSetor = offsetBloco % DISK_SECTORDATASIZE;
+		unsigned int setorNoBloco = offsetBloco / DISK_SECTORDATASIZE;
+		unsigned int enderecoSetor = enderecoBloco + setorNoBloco;
+		unsigned int copiar = quantidade - lidos;
 		unsigned int espacoSetor = DISK_SECTORDATASIZE - offsetSetor;
-		unsigned int faltam = quantidade - lidos;
+		unsigned int espacoBloco = tamanhoBloco - offsetBloco;
+		if (copiar > espacoSetor) copiar = espacoSetor;
+		if (copiar > espacoBloco) copiar = espacoBloco;
 
-		unsigned int copiar = faltam;
-
-		if (copiar > espacoSetor)
-			copiar = espacoSetor;
+		unsigned char setor[DISK_SECTORDATASIZE];
+		if (diskReadSector(discoMontado, enderecoSetor, setor) < 0)
+			return lidos > 0 ? (int)lidos : -1;
 
 		memcpy(buf + lidos, setor + offsetSetor, copiar);
-
 		lidos += copiar;
-		tabelaDesArq[fd].cursor += copiar;
-
-		if (lidos < quantidade)
-		{
-			enderecoSetor++;
-			offsetSetor = 0;
-
-			if (diskReadSector(discoMontado, enderecoSetor, setor) < 0)
-				return lidos > 0 ? lidos : -1;
-		}
+		descritor->cursor += copiar;
 	}
-	return lidos;
+
+	return (int)lidos;
 }
 
-// Funcao para a escrita de um arquivo, a partir de um descritor de arquivo
-// existente. Os dados de buf sao copiados para o disco a partir da posição
-// atual do cursor e terao tamanho maximo de nbytes. Ao fim, o cursor deve
-// ter posicao atualizada para que a proxima operacao ocorra a partir do
-// proximo byte apos o ultimo escrito. Retorna o numero de bytes
-// efetivamente escritos em caso de sucesso ou -1, caso contrario
+/*
+ * Procura um bloco livre no bitmap, marca-o como ocupado e devolve
+ * seu endereco inicial em setores. Retorna 0 em sucesso e -1 em falha.
+ */
+static int myFSAllocateBlock(unsigned int *enderecoBloco)
+{
+	if (!discoMontado || !enderecoBloco || tamanhoBloco == 0 ||
+	    tamanhoBloco % DISK_SECTORDATASIZE != 0)
+		return -1;
+
+	unsigned char mapa[DISK_SECTORDATASIZE];
+	const unsigned int bitsPorSetor = DISK_SECTORDATASIZE * 8;
+
+	for (unsigned int b = 0; b < totalBlocos; b++)
+	{
+		unsigned int bit = b % bitsPorSetor;
+		unsigned int setorMapa = inicioBitmap + b / bitsPorSetor;
+
+		if (diskReadSector(discoMontado, setorMapa, mapa) < 0)
+			return -1;
+
+		if ((mapa[bit / 8] & (1u << (bit % 8))) == 0)
+		{
+			mapa[bit / 8] |= (unsigned char)(1u << (bit % 8));
+			if (diskWriteSector(discoMontado, setorMapa, mapa) < 0)
+				return -1;
+
+			*enderecoBloco = inicioDados +
+			                 b * (tamanhoBloco / DISK_SECTORDATASIZE);
+			return 0;
+		}
+	}
+
+	return -1; /* Nao ha blocos livres. */
+}
+
 int myFSWrite(int fd, const char *buf, unsigned int nbytes)
 {
-	return -1;
+	if (fd < 1 || fd > MAX_FDS || !sistemaMontado ||
+	    discoMontado == NULL || (buf == NULL && nbytes > 0) ||
+	    tamanhoBloco == 0 ||
+	    tamanhoBloco % DISK_SECTORDATASIZE != 0)
+		return -1;
+
+	int indice = fd - 1;
+	ArquivoDescritor *descritor = &tabelaDesArq[indice];
+
+	if (!descritor->ocupado || descritor->inode == NULL ||
+	    descritor->tipo != FILETYPE_REGULAR)
+		return -1;
+
+	if (nbytes == 0)
+		return 0;
+
+	Inode *inode = descritor->inode;
+	unsigned int cursorInicial = descritor->cursor;
+	unsigned int tamanhoAntigo = inodeGetFileSize(inode);
+	unsigned int escritos = 0;
+
+	while (escritos < nbytes)
+	{
+		unsigned int posicao = cursorInicial + escritos;
+		unsigned int numeroBloco = posicao / tamanhoBloco;
+		unsigned int offsetBloco = posicao % tamanhoBloco;
+		unsigned int enderecoBloco = inodeGetBlockAddr(inode, numeroBloco);
+
+		/* Aloca um bloco quando a posicao ainda nao possui endereco. */
+		if (enderecoBloco == 0)
+		{
+			if (myFSAllocateBlock(&enderecoBloco) < 0)
+				break;
+
+			if (inodeAddBlock(inode, enderecoBloco) < 0)
+				break;
+		}
+
+		unsigned int offsetSetor = offsetBloco % DISK_SECTORDATASIZE;
+		unsigned int setorNoBloco = offsetBloco / DISK_SECTORDATASIZE;
+		unsigned int enderecoSetor = enderecoBloco + setorNoBloco;
+		unsigned int espacoSetor = DISK_SECTORDATASIZE - offsetSetor;
+		unsigned int quantidade = nbytes - escritos;
+
+		if (quantidade > espacoSetor)
+			quantidade = espacoSetor;
+
+		unsigned char setor[DISK_SECTORDATASIZE];
+
+		/* Preserva os bytes do setor que nao serao sobrescritos. */
+		if (diskReadSector(discoMontado, enderecoSetor, setor) < 0)
+			break;
+
+		memcpy(setor + offsetSetor, buf + escritos, quantidade);
+
+		if (diskWriteSector(discoMontado, enderecoSetor, setor) < 0)
+			break;
+
+		escritos += quantidade;
+	}
+
+	if (escritos > 0)
+	{
+		unsigned int novoCursor = cursorInicial + escritos;
+		unsigned int novoTamanho = tamanhoAntigo;
+
+		if (novoCursor > novoTamanho)
+			novoTamanho = novoCursor;
+
+		inodeSetFileSize(inode, novoTamanho);
+		descritor->cursor = novoCursor;
+
+		if (inodeSave(inode) < 0)
+			return -1;
+	}
+
+	return escritos > 0 ? (int)escritos : -1;
 }
 
 // Funcao para fechar um arquivo, a partir de um descritor de arquivo
 // existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
 int myFSClose(int fd)
 {
-	return -1;
+	if (fd < 1 || fd > MAX_FDS)
+		return -1;
+
+	int indice = fd - 1;
+	ArquivoDescritor *descritor = &tabelaDesArq[indice];
+
+	if (!descritor->ocupado || descritor->inode == NULL ||
+	    descritor->tipo != FILETYPE_REGULAR)
+		return -1;
+
+	/* Persiste os metadados antes de liberar o descritor. */
+	if (inodeSave(descritor->inode) < 0)
+		return -1;
+
+	free(descritor->inode);
+	descritor->inode = NULL;
+	descritor->cursor = 0;
+	descritor->tipo = 0;
+	descritor->ocupado = 0;
+
+	return 0;
 }
 
 // Funcao para abertura de um diretorio, a partir do caminho
@@ -451,5 +556,23 @@ int myFSCloseDir(int fd)
 // Caso contrario, retorna -1
 int installMyFS(void)
 {
-	return -1;
+	/* O VFS conserva este ponteiro, entao FSInfo tem duracao estatica. */
+	static FSInfo informacoesMyFS = {
+		'M',
+		"MyFS",
+		myFSIsIdle,
+		myFSFormat,
+		myFSxMount,
+		myFSOpen,
+		myFSRead,
+		myFSWrite,
+		myFSClose,
+		myFSOpenDir,
+		myFSReadDir,
+		myFSLink,
+		myFSUnlink,
+		myFSCloseDir
+	};
+
+	return vfsRegisterFS(&informacoesMyFS);
 }
