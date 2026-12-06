@@ -305,7 +305,80 @@ int myFSOpen(Disk *d, const char *path)
 // efetivamente lidos em caso de sucesso ou -1, caso contrario.
 int myFSRead(int fd, char *buf, unsigned int nbytes)
 {
-	return -1;
+	if (fd < 0 || fd >= MAX_FDS)
+		return -1;
+
+	if (!tabelaDesArq[fd].ocupado)
+		return -1;
+
+	if (tabelaDesArq[fd].inode == NULL)
+		return -1;
+
+	if (buf == NULL)
+		return -1;
+
+	Inode *inode = tabelaDesArq[fd].inode;
+
+	unsigned int tamanhoArquivo = inodeGetFileSize(inode);
+
+	if (tabelaDesArq[fd].cursor >= tamanhoArquivo)
+		return 0;
+
+	unsigned int restantes = tamanhoArquivo - tabelaDesArq[fd].cursor;
+
+	unsigned int quantidade = nbytes;
+
+	if (quantidade > restantes)
+		quantidade = restantes;
+
+	unsigned int numBloco = tabelaDesArq[fd].cursor / tamanhoBloco;
+	unsigned int offsetBloco = tabelaDesArq[fd].cursor % tamanhoBloco;
+	unsigned int enderecoBloco = inodeGetBlockAddr(inode, numBloco);
+
+	if (enderecoBloco == 0)
+		return -1;
+
+	unsigned int setorNoBloco = offsetBloco / DISK_SECTORDATASIZE;
+
+	unsigned int offsetSetor = offsetBloco % DISK_SECTORDATASIZE;
+	unsigned int enderecoSetor = enderecoBloco + setorNoBloco;
+	unsigned char setor[DISK_SECTORDATASIZE];
+	if (diskReadSector(discoMontado, enderecoSetor, setor) < 0)
+		return -1;
+	unsigned int espacoSetor = DISK_SECTORDATASIZE - offsetSetor;
+	unsigned int copiar = quantidade;
+
+	if (copiar > espacoSetor)
+		copiar = espacoSetor;
+
+	memcpy(buf, setor + offsetSetor, copiar);
+	unsigned int lidos = 0;
+
+	while (lidos < quantidade)
+	{
+		unsigned int espacoSetor = DISK_SECTORDATASIZE - offsetSetor;
+		unsigned int faltam = quantidade - lidos;
+
+		unsigned int copiar = faltam;
+
+		if (copiar > espacoSetor)
+			copiar = espacoSetor;
+
+		memcpy(buf + lidos, setor + offsetSetor, copiar);
+
+		lidos += copiar;
+		tabelaDesArq[fd].cursor += copiar;
+
+		if (lidos < quantidade)
+		{
+			enderecoSetor++;
+			offsetSetor = 0;
+
+			if (diskReadSector(discoMontado, enderecoSetor, setor) < 0)
+				return lidos > 0 ? lidos : -1;
+		}
+	}
+	return lidos;
 }
 
 // Funcao para a escrita de um arquivo, a partir de um descritor de arquivo
