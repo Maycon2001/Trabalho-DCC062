@@ -16,12 +16,16 @@
 #include "util.h"
 #include <string.h>
 
+#define INODE_RAIZ 1
+#define BITS_POR_SETOR (DISK_SECTORDATASIZE * 8)
+
 // Declaracoes globais
 typedef struct
 {
 	int ocupado;
 	Inode *inode;
 	int tipo;
+	unsigned int cursor;
 } ArquivoDescritor;
 
 // Tabela global de descritores
@@ -32,6 +36,7 @@ unsigned int tamanhoBloco;
 unsigned int totalBlocos;
 unsigned int totalInodes;
 unsigned int inicioDados;
+unsigned int inicioBitmap;
 
 Disk *discoMontado = NULL;
 int sistemaMontado = 0;
@@ -66,16 +71,25 @@ int myFSFormat(Disk *d, unsigned int blockSize)
 	unsigned long tDisco = diskGetNumSectors(d);
 	unsigned long sectReservaInode = tDisco / 16;
 	unsigned long tInode = sectReservaInode * inodeNumInodesPerSector();
-	unsigned long setDados = inodeAreaBeginSector() + sectReservaInode;
-	if (sectReservaInode == 0 || setDados >= tDisco)
+	unsigned long setBitmap = inodeAreaBeginSector() + sectReservaInode;
+	unsigned long setPorBloco = blockSize / DISK_SECTORDATASIZE;
+	if (sectReservaInode == 0 || setBitmap >= tDisco)
 		return -1;
-	unsigned long tBloco = (tDisco - setDados) / (blockSize / DISK_SECTORDATASIZE);
+
+	unsigned long nSetBitmap = ((tDisco - setBitmap) / setPorBloco + BITS_POR_SETOR - 1) / BITS_POR_SETOR;
+	unsigned long setDados = setBitmap + nSetBitmap;
+	if (setDados >= tDisco)
+		return -1;
+	unsigned long tBloco = (tDisco - setDados) / setPorBloco;
+	if (tBloco == 0)
+		return -1;
 
 	unsigned char setor[DISK_SECTORDATASIZE] = {0};
 	ul2char(blockSize, &setor[0]);
 	ul2char(tBloco, &setor[4]);
 	ul2char(tInode, &setor[8]);
 	ul2char(setDados, &setor[12]);
+	ul2char(setBitmap, &setor[16]);
 	if (diskWriteSector(d, 1, setor) < 0)
 		return -1;
 
@@ -86,6 +100,25 @@ int myFSFormat(Disk *d, unsigned int blockSize)
 			return -1;
 		free(in);
 	}
+
+	unsigned char mapa[DISK_SECTORDATASIZE] = {0};
+	for (unsigned long i = 0; i < nSetBitmap; i++)
+	{
+		mapa[0] = (i == 0) ? 1 : 0;
+		if (diskWriteSector(d, setBitmap + i, mapa) < 0)
+			return -1;
+	}
+
+	Inode *raiz = inodeLoad(INODE_RAIZ, d);
+	if (!raiz)
+		return -1;
+	inodeSetFileType(raiz, FILETYPE_DIR);
+	inodeSetRefCount(raiz, 1);
+	int ret = inodeAddBlock(raiz, setDados);
+	free(raiz);
+	if (ret < 0)
+		return -1;
+
 	return tBloco;
 }
 
@@ -113,6 +146,7 @@ int myFSxMount(Disk *d, int x)
 		char2ul(&setor[4], &totalBlocos);
 		char2ul(&setor[8], &totalInodes);
 		char2ul(&setor[12], &inicioDados);
+		char2ul(&setor[16], &inicioBitmap);
 
 		if (tamanhoBloco == 0 ||
 			tamanhoBloco % DISK_SECTORDATASIZE != 0 ||
@@ -120,7 +154,8 @@ int myFSxMount(Disk *d, int x)
 			totalInodes == 0)
 			return 0;
 
-		if (inicioDados >= diskGetNumSectors(d))
+		if (inicioBitmap >= inicioDados ||
+			inicioDados >= diskGetNumSectors(d))
 			return 0;
 
 		discoMontado = d;
@@ -152,6 +187,113 @@ int myFSxMount(Disk *d, int x)
 // em caso de sucesso. Retorna -1, caso contrario.
 int myFSOpen(Disk *d, const char *path)
 {
+
+	if (!sistemaMontado || d != discoMontado || !path || path[0] != '/')
+		return -1;
+
+	int fd = 0;
+	while (fd < MAX_FDS && tabelaDesArq[fd].ocupado)
+		fd++;
+	if (fd == MAX_FDS)
+		return -1;
+
+	Inode *atual = inodeLoad(1, d);
+	const char *p = path + 1;
+
+	while (atual)
+	{
+		size_t n = strcspn(p, "/");
+		int ultimo = (p[n] == '\0');
+		if (n == 0 || n > MAX_FILENAME_LENGTH || inodeGetFileType(atual) != FILETYPE_DIR)
+			break;
+
+		unsigned char setor[DISK_SECTORDATASIZE];
+		unsigned int num = 0, tam = inodeGetFileSize(atual);
+		for (unsigned int pos = 0; pos < tam && !num; pos += DISK_SECTORDATASIZE)
+		{
+			unsigned int end = inodeGetBlockAddr(atual, pos / tamanhoBloco);
+			if (!end || diskReadSector(d, end + pos % tamanhoBloco / DISK_SECTORDATASIZE, setor) < 0)
+			{
+				free(atual);
+				return -1;
+			}
+			if (strncmp((char *)setor + 4, p, n) == 0 && setor[4 + n] == '\0')
+				char2ul(setor, &num);
+		}
+
+		Inode *prox = NULL;
+		if (num)
+			prox = inodeLoad(num, d);
+		else if (ultimo)
+		{
+
+			num = inodeFindFreeInode(1, d);
+			if (!num || num > totalInodes)
+				break;
+
+			unsigned int precisa = (tam && tam % tamanhoBloco == 0) ? 2 : 1;
+			unsigned int blocos[2], achados = 0;
+			unsigned char mapa[DISK_SECTORDATASIZE];
+			for (unsigned int b = 0; b < totalBlocos && achados < precisa; b++)
+			{
+				unsigned int bit = b % (DISK_SECTORDATASIZE * 8);
+				unsigned int s = inicioBitmap + b / (DISK_SECTORDATASIZE * 8);
+				if (bit == 0 && diskReadSector(d, s, mapa) < 0)
+					break;
+				if (!(mapa[bit / 8] & (1 << (bit % 8))))
+				{
+					mapa[bit / 8] |= 1 << (bit % 8);
+					if (diskWriteSector(d, s, mapa) < 0)
+						break;
+					blocos[achados++] = inicioDados + b * (tamanhoBloco / DISK_SECTORDATASIZE);
+				}
+			}
+			if (achados < precisa)
+				break;
+
+			prox = inodeLoad(num, d);
+			if (!prox)
+				break;
+			inodeSetFileType(prox, FILETYPE_REGULAR);
+			inodeSetFileSize(prox, 0);
+			inodeSetRefCount(prox, 1);
+			if (inodeAddBlock(prox, blocos[0]) < 0 ||
+				(precisa == 2 && inodeAddBlock(atual, blocos[1]) < 0))
+			{
+				free(prox);
+				break;
+			}
+
+			memset(setor, 0, sizeof(setor));
+			ul2char(num, setor);
+			memcpy(setor + 4, p, n);
+			unsigned int end = inodeGetBlockAddr(atual, tam / tamanhoBloco);
+			inodeSetFileSize(atual, tam + DISK_SECTORDATASIZE);
+			if (!end || diskWriteSector(d, end + tam % tamanhoBloco / DISK_SECTORDATASIZE, setor) < 0 ||
+				inodeSave(atual) < 0)
+			{
+				free(prox);
+				break;
+			}
+		}
+
+		free(atual);
+		atual = prox;
+
+		if (atual && ultimo)
+		{
+			if (inodeGetFileType(atual) != FILETYPE_REGULAR)
+				break;
+			tabelaDesArq[fd].ocupado = 1;
+			tabelaDesArq[fd].inode = atual;
+			tabelaDesArq[fd].tipo = FILETYPE_REGULAR;
+			tabelaDesArq[fd].cursor = 0;
+			return fd + 1;
+		}
+		p += n + 1;
+	}
+
+	free(atual);
 	return -1;
 }
 
