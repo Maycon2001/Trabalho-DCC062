@@ -258,7 +258,7 @@ int myFSOpen(Disk *d, const char *path)
 			inodeSetFileSize(prox, 0);
 			inodeSetRefCount(prox, 1);
 			if (inodeAddBlock(prox, blocos[0]) < 0 ||
-				(precisa == 2 && inodeAddBlock(atual, blocos[1]) < 0))
+				(precisa == 2 && inodeAddBlock(prox, blocos[1]) < 0))
 			{
 				free(prox);
 				break;
@@ -410,7 +410,7 @@ int myFSWrite(int fd, const char *buf, unsigned int nbytes)
 	if (!descritor->ocupado || descritor->inode == NULL ||
 	    descritor->tipo != FILETYPE_REGULAR)
 		return -1;
-
+ 
 	if (nbytes == 0)
 		return 0;
 
